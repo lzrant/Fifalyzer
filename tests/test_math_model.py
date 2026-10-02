@@ -12,6 +12,7 @@ from ml.math_model import (
     dixon_coles_score_matrix,
     entropy_confidence,
     expected_goals,
+    modal_scoreline,
     poisson_outcome_probabilities,
     predict_outcome,
 )
@@ -91,6 +92,10 @@ def test_dixon_coles_adjusts_only_low_score_cells_against_standard_poisson() -> 
     assert adjusted_matrix[1, 0] < standard_matrix[1, 0]
     assert adjusted_matrix[0, 1] < standard_matrix[0, 1]
     assert adjusted_matrix[2, 2] == standard_matrix[2, 2]
+
+
+def test_modal_scoreline_uses_most_probable_dixon_coles_cell() -> None:
+    assert modal_scoreline(1.6, 0.6) == (1, 0)
 
 
 def test_weight_vector_matches_feature_contract() -> None:

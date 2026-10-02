@@ -55,6 +55,24 @@ def predict_custom(request: CustomPredictionRequest) -> PredictionResponse:
         away_days_since_last_match=request.away_days_since_last_match,
         home_xg_per_game_rolling=request.home_xg_per_game_rolling,
         away_xga_per_game_rolling=request.away_xga_per_game_rolling,
+        home_venue_goals_scored_rolling=request.home_venue_goals_scored_rolling,
+        home_venue_goals_conceded_rolling=request.home_venue_goals_conceded_rolling,
+        away_venue_goals_scored_rolling=request.away_venue_goals_scored_rolling,
+        away_venue_goals_conceded_rolling=request.away_venue_goals_conceded_rolling,
+        home_venue_shots_for_rolling=request.home_venue_shots_for_rolling,
+        home_venue_shots_against_rolling=request.home_venue_shots_against_rolling,
+        away_venue_shots_for_rolling=request.away_venue_shots_for_rolling,
+        away_venue_shots_against_rolling=request.away_venue_shots_against_rolling,
+        squad_ratings_informative=request.squad_ratings_informative,
+        key_player_data_informative=request.key_player_data_informative,
+        home_team_attack_rating=request.home_team_attack_rating,
+        home_team_defense_rating=request.home_team_defense_rating,
+        away_team_attack_rating=request.away_team_attack_rating,
+        away_team_defense_rating=request.away_team_defense_rating,
+        team_ratings_informative=request.team_ratings_informative,
+        market_home_probability=request.market_home_probability,
+        market_draw_probability=request.market_draw_probability,
+        market_away_probability=request.market_away_probability,
         minute=request.minute if request.include_live_state else None,
         home_goals=request.home_goals if request.include_live_state else None,
         away_goals=request.away_goals if request.include_live_state else None,
@@ -86,6 +104,7 @@ def predict_custom(request: CustomPredictionRequest) -> PredictionResponse:
         drivers=prediction.drivers,
         tactical_report=tactical_report,
         analyst_summary=_summary(request.home_team, request.away_team, prediction.drivers, prediction.confidence_score),
+        model_vs_market_divergence=prediction.model_vs_market_divergence,
     )
 
 
@@ -223,6 +242,7 @@ def _build_prediction(request: PredictionRequest) -> PredictionResponse:
         drivers=prediction.drivers,
         tactical_report=tactical_report,
         analyst_summary=_summary(home["name"], away["name"], prediction.drivers, prediction.confidence_score),
+        model_vs_market_divergence=prediction.model_vs_market_divergence,
     )
 
 

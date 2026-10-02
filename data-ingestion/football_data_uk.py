@@ -64,50 +64,75 @@ def engineer_match_features(raw_rows: list[dict[str, str]]) -> list[dict[str, An
     h2h: dict[tuple[str, str], list[float]] = {}
     engineered: list[dict[str, Any]] = []
 
-    for match in matches:
-        home = match["home_team"]
-        away = match["away_team"]
-        home_state = state.setdefault(home, _blank_team_state())
-        away_state = state.setdefault(away, _blank_team_state())
-        home_days = _days_since(home_state["last_date"], match["date"])
-        away_days = _days_since(away_state["last_date"], match["date"])
+    dates = sorted({match["date"].date() for match in matches})
+    for match_date in dates:
+        date_matches = [match for match in matches if match["date"].date() == match_date]
+        for match in date_matches:
+            home = match["home_team"]
+            away = match["away_team"]
+            home_state = state.setdefault(home, _blank_team_state())
+            away_state = state.setdefault(away, _blank_team_state())
+            home_days = _days_since(home_state["last_date"], match["date"])
+            away_days = _days_since(away_state["last_date"], match["date"])
 
-        if home_state["games"] >= 3 and away_state["games"] >= 3:
-            engineered.append(
-                {
-                    "season": match["season"],
-                    "division": match["division"],
-                    "date": match["date"].date().isoformat(),
-                    "home_team_id": _team_id(home),
-                    "away_team_id": _team_id(away),
-                    "home_team": home,
-                    "away_team": away,
-                    "home_goals": match["home_goals"],
-                    "away_goals": match["away_goals"],
-                    "home_recent_form_score": _recent_average(home_state["points"], fallback=0.5) / 3,
-                    "away_recent_form_score": _recent_average(away_state["points"], fallback=0.5) / 3,
-                    "h2h_win_rate_home": _recent_average(h2h.get((home, away), []), fallback=0.5),
-                    "home_avg_goals_scored": _recent_average(home_state["goals_for"], fallback=1.35),
-                    "away_avg_goals_conceded": _recent_average(away_state["goals_against"], fallback=1.25),
-                    "home_squad_fifa_avg": 75.0,
-                    "away_squad_fifa_avg": 75.0,
-                    "home_key_player_out": "false",
-                    "away_key_player_out": "false",
-                    "home_days_since_last_match": home_days,
-                    "away_days_since_last_match": away_days,
-                    "home_xg_per_game_rolling": _recent_average(home_state["xg_for_proxy"], fallback=1.35),
-                    "away_xga_per_game_rolling": _recent_average(away_state["xg_against_proxy"], fallback=1.25),
-                    "market_home_probability": match.get("market_home_probability"),
-                    "market_draw_probability": match.get("market_draw_probability"),
-                    "market_away_probability": match.get("market_away_probability"),
-                }
-            )
+            if home_state["games"] >= 3 and away_state["games"] >= 3:
+                engineered.append(_engineered_row(match, home_state, away_state, home_days, away_days, h2h))
 
-        _update_team_state(home_state, match, side="home")
-        _update_team_state(away_state, match, side="away")
-        _update_h2h(h2h, match)
+        for match in date_matches:
+            _update_team_state(state.setdefault(match["home_team"], _blank_team_state()), match, side="home")
+            _update_team_state(state.setdefault(match["away_team"], _blank_team_state()), match, side="away")
+            _update_h2h(h2h, match)
 
     return engineered
+
+
+def _engineered_row(
+    match: dict[str, Any],
+    home_state: dict[str, Any],
+    away_state: dict[str, Any],
+    home_days: int,
+    away_days: int,
+    h2h: dict[tuple[str, str], list[float]],
+) -> dict[str, Any]:
+    home = match["home_team"]
+    away = match["away_team"]
+    return {
+        "season": match["season"],
+        "division": match["division"],
+        "date": match["date"].date().isoformat(),
+        "home_team_id": _team_id(home),
+        "away_team_id": _team_id(away),
+        "home_team": home,
+        "away_team": away,
+        "home_goals": match["home_goals"],
+        "away_goals": match["away_goals"],
+        "home_recent_form_score": _recent_average(home_state["points"], fallback=0.5) / 3,
+        "away_recent_form_score": _recent_average(away_state["points"], fallback=0.5) / 3,
+        "h2h_win_rate_home": _recent_average(h2h.get((home, away), []), fallback=0.5),
+        "home_avg_goals_scored": _recent_average(home_state["goals_for"], fallback=1.35),
+        "away_avg_goals_conceded": _recent_average(away_state["goals_against"], fallback=1.25),
+        "home_squad_fifa_avg": 75.0,
+        "away_squad_fifa_avg": 75.0,
+        "squad_ratings_informative": "false",
+        "home_key_player_out": "false",
+        "away_key_player_out": "false",
+        "key_player_data_informative": "false",
+        "home_days_since_last_match": home_days,
+        "away_days_since_last_match": away_days,
+        "home_xg_per_game_rolling": _recent_average(home_state["xg_for_proxy"], fallback=1.35),
+        "away_xga_per_game_rolling": _recent_average(away_state["xg_against_proxy"], fallback=1.25),
+        "home_venue_goals_scored_rolling": _venue_average(home_state, "home", "goals_for"),
+        "home_venue_goals_conceded_rolling": _venue_average(home_state, "home", "goals_against"),
+        "away_venue_goals_scored_rolling": _venue_average(away_state, "away", "goals_for"),
+        "away_venue_goals_conceded_rolling": _venue_average(away_state, "away", "goals_against"),
+        "home_venue_shots_for_rolling": _venue_average(home_state, "home", "shots_for"),
+        "home_venue_shots_against_rolling": _venue_average(home_state, "home", "shots_against"),
+        "away_venue_shots_for_rolling": _venue_average(away_state, "away", "shots_for"),
+        "away_venue_shots_against_rolling": _venue_average(away_state, "away", "shots_against"),
+        "market_home_probability": match.get("market_home_probability"),
+        "market_draw_probability": match.get("market_draw_probability"),
+        "market_away_probability": match.get("market_away_probability"),
+    }
 
 
 def _read_csv(text: str, *, season: str, division: str) -> list[dict[str, str]]:
@@ -164,6 +189,10 @@ def _blank_team_state() -> dict[str, Any]:
         "goals_against": [],
         "xg_for_proxy": [],
         "xg_against_proxy": [],
+        "venue": {
+            "home": {key: [] for key in ("goals_for", "goals_against", "shots_for", "shots_against")},
+            "away": {key: [] for key in ("goals_for", "goals_against", "shots_for", "shots_against")},
+        },
         "last_date": None,
     }
 
@@ -183,7 +212,19 @@ def _update_team_state(state: dict[str, Any], match: dict[str, Any], *, side: st
     state["goals_against"].append(goals_against)
     state["xg_for_proxy"].append(_xg_proxy(shots_for, shots_on_target_for, fallback=goals_for))
     state["xg_against_proxy"].append(_xg_proxy(shots_against, shots_on_target_against, fallback=goals_against))
+    venue = state["venue"][side]
+    venue["goals_for"].append(float(goals_for))
+    venue["goals_against"].append(float(goals_against))
+    if shots_for is not None:
+        venue["shots_for"].append(shots_for)
+    if shots_against is not None:
+        venue["shots_against"].append(shots_against)
     state["last_date"] = match["date"]
+
+
+def _venue_average(state: dict[str, Any], side: str, metric: str) -> float | None:
+    values = state["venue"][side][metric]
+    return _recent_average(values, fallback=0.0) if values else None
 
 
 def _update_h2h(h2h: dict[tuple[str, str], list[float]], match: dict[str, Any]) -> None:

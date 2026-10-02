@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import csv
+from dataclasses import replace
 from dataclasses import dataclass
+from datetime import date, datetime
 from math import log
 import sys
 from pathlib import Path
@@ -9,8 +11,12 @@ from typing import Iterable
 
 try:
     from .predictor import MatchFeatures, predict_match
+    from .market_blend import blend_probabilities, fit_market_blend_weight
+    from .team_ratings import TeamMatch, TeamRating, walk_forward_ratings
 except ImportError:
     from predictor import MatchFeatures, predict_match
+    from market_blend import blend_probabilities, fit_market_blend_weight
+    from team_ratings import TeamMatch, TeamRating, walk_forward_ratings
 
 
 LABELS = ("home", "draw", "away")
@@ -20,8 +26,13 @@ LABELS = ("home", "draw", "away")
 class MatchRow:
     season: str
     label: str
+    home_goals: int
+    away_goals: int
     features: MatchFeatures
     market_probabilities: tuple[float, float, float] | None
+    match_date: date
+    home_team_id: str
+    away_team_id: str
 
 
 @dataclass(frozen=True)
@@ -54,21 +65,46 @@ class SeasonEvaluation:
     train_seasons: tuple[str, ...]
     test_rows: int
     model: Metrics
+    blend: Metrics
     climatology: Metrics
     market: Metrics | None
 
 
 def load_rows(path: str | Path) -> list[MatchRow]:
     with Path(path).open(newline="", encoding="utf-8") as handle:
-        return [parse_row(row) for row in csv.DictReader(handle)]
+        records = list(csv.DictReader(handle))
+    squad_informative = all(
+        len({float(row[key]) for row in records if _optional_float(row.get(key)) is not None}) > 1
+        for key in ("home_squad_fifa_avg", "away_squad_fifa_avg")
+    )
+    key_player_informative = any(
+        _to_bool(row.get("home_key_player_out", "false")) or _to_bool(row.get("away_key_player_out", "false"))
+        for row in records
+    )
+    parsed = [
+        parse_row(
+            row,
+            squad_ratings_informative=squad_informative,
+            key_player_data_informative=key_player_informative,
+        )
+        for row in records
+    ]
+    return attach_walk_forward_ratings(parsed)
 
 
-def parse_row(row: dict[str, str]) -> MatchRow:
+def parse_row(
+    row: dict[str, str],
+    *,
+    squad_ratings_informative: bool | None = None,
+    key_player_data_informative: bool | None = None,
+) -> MatchRow:
     home_goals = int(row["home_goals"])
     away_goals = int(row["away_goals"])
     return MatchRow(
         season=row["season"],
         label=label_from_score(home_goals, away_goals),
+        home_goals=home_goals,
+        away_goals=away_goals,
         features=MatchFeatures(
             home_recent_form_score=float(row["home_recent_form_score"]),
             away_recent_form_score=float(row["away_recent_form_score"]),
@@ -83,9 +119,70 @@ def parse_row(row: dict[str, str]) -> MatchRow:
             away_days_since_last_match=int(row["away_days_since_last_match"]),
             home_xg_per_game_rolling=_optional_float(row.get("home_xg_per_game_rolling")),
             away_xga_per_game_rolling=_optional_float(row.get("away_xga_per_game_rolling")),
+            home_venue_goals_scored_rolling=_optional_float(row.get("home_venue_goals_scored_rolling")),
+            home_venue_goals_conceded_rolling=_optional_float(row.get("home_venue_goals_conceded_rolling")),
+            away_venue_goals_scored_rolling=_optional_float(row.get("away_venue_goals_scored_rolling")),
+            away_venue_goals_conceded_rolling=_optional_float(row.get("away_venue_goals_conceded_rolling")),
+            home_venue_shots_for_rolling=_optional_float(row.get("home_venue_shots_for_rolling")),
+            home_venue_shots_against_rolling=_optional_float(row.get("home_venue_shots_against_rolling")),
+            away_venue_shots_for_rolling=_optional_float(row.get("away_venue_shots_for_rolling")),
+            away_venue_shots_against_rolling=_optional_float(row.get("away_venue_shots_against_rolling")),
+            squad_ratings_informative=(
+                _optional_bool(row.get("squad_ratings_informative"))
+                if squad_ratings_informative is None
+                else squad_ratings_informative
+            ),
+            key_player_data_informative=(
+                _optional_bool(row.get("key_player_data_informative"))
+                if key_player_data_informative is None
+                else key_player_data_informative
+            ),
+            market_home_probability=(market[0] if (market := _market_probabilities(row)) else None),
+            market_draw_probability=(market[1] if market else None),
+            market_away_probability=(market[2] if market else None),
         ),
         market_probabilities=_market_probabilities(row),
+        match_date=_parse_date(row.get("date", "")),
+        home_team_id=str(row.get("home_team_id", row.get("home_team", "home"))),
+        away_team_id=str(row.get("away_team_id", row.get("away_team", "away"))),
     )
+
+
+def attach_walk_forward_ratings(rows: list[MatchRow]) -> list[MatchRow]:
+    """Attach ratings available before each row's fixture date."""
+    if not rows:
+        return []
+    snapshots = walk_forward_ratings(
+        [
+            TeamMatch(
+                date=row.match_date,
+                home_team=row.home_team_id,
+                away_team=row.away_team_id,
+                home_goals=row.home_goals,
+                away_goals=row.away_goals,
+            )
+            for row in rows
+        ]
+    )
+    attached: list[MatchRow] = []
+    for row, snapshot in zip(rows, snapshots):
+        home_rating = snapshot.get(row.home_team_id, TeamRating())
+        away_rating = snapshot.get(row.away_team_id, TeamRating())
+        informative = home_rating.matches >= 3 and away_rating.matches >= 3
+        attached.append(
+            replace(
+                row,
+                features=replace(
+                    row.features,
+                    home_team_attack_rating=home_rating.attack,
+                    home_team_defense_rating=home_rating.defence,
+                    away_team_attack_rating=away_rating.attack,
+                    away_team_defense_rating=away_rating.defence,
+                    team_ratings_informative=informative,
+                ),
+            )
+        )
+    return attached
 
 
 def walk_forward_splits(rows: list[MatchRow]) -> list[tuple[tuple[str, ...], str, list[MatchRow], list[MatchRow]]]:
@@ -102,6 +199,7 @@ def walk_forward_splits(rows: list[MatchRow]) -> list[tuple[tuple[str, ...], str
 def evaluate_walk_forward(rows: list[MatchRow]) -> list[SeasonEvaluation]:
     if not rows:
         raise ValueError("No rows found. Provide a non-empty historical match CSV.")
+    rows = attach_walk_forward_ratings(rows)
     splits = walk_forward_splits(rows)
     if not splits:
         raise ValueError("Need at least two seasons for walk-forward validation.")
@@ -109,27 +207,56 @@ def evaluate_walk_forward(rows: list[MatchRow]) -> list[SeasonEvaluation]:
     evaluations: list[SeasonEvaluation] = []
     for train_seasons, season, train_rows, test_rows in splits:
         climatology = climatology_probabilities(train_rows)
-        labels = [row.label for row in test_rows]
-        model_predictions = [model_probabilities(row) for row in test_rows]
-        climatology_predictions = [climatology for _ in test_rows]
-        market_rows = [row for row in test_rows if row.market_probabilities is not None]
-
         evaluations.append(
-            SeasonEvaluation(
-                season=season,
+            _season_evaluation(
                 train_seasons=train_seasons,
-                test_rows=len(test_rows),
-                model=calculate_metrics(labels, model_predictions),
-                climatology=calculate_metrics(labels, climatology_predictions),
-                market=calculate_metrics(
-                    [row.label for row in market_rows],
-                    [row.market_probabilities for row in market_rows if row.market_probabilities is not None],
-                )
-                if market_rows
-                else None,
+                season=season,
+                train_rows=train_rows,
+                test_rows=test_rows,
+                climatology=climatology,
             )
         )
     return evaluations
+
+
+def _season_evaluation(
+    *,
+    train_seasons: tuple[str, ...],
+    season: str,
+    train_rows: list[MatchRow],
+    test_rows: list[MatchRow],
+    climatology: tuple[float, float, float],
+) -> SeasonEvaluation:
+    labels = [row.label for row in test_rows]
+    model_predictions = [model_probabilities(row, apply_market_blend=False) for row in test_rows]
+    validation_season = train_seasons[-1] if train_seasons else None
+    validation_rows = [row for row in train_rows if row.season == validation_season]
+    blend_weight = fit_market_blend_weight(
+        [model_probabilities(row, apply_market_blend=False) for row in validation_rows],
+        [row.market_probabilities for row in validation_rows],
+        [row.label for row in validation_rows],
+    )
+    blend_predictions = [
+        blend_probabilities(model, row.market_probabilities, blend_weight)
+        if row.market_probabilities is not None
+        else model
+        for row, model in zip(test_rows, model_predictions)
+    ]
+    market_rows = [row for row in test_rows if row.market_probabilities is not None]
+    return SeasonEvaluation(
+        season=season,
+        train_seasons=train_seasons,
+        test_rows=len(test_rows),
+        model=calculate_metrics(labels, model_predictions),
+        blend=calculate_metrics(labels, blend_predictions),
+        climatology=calculate_metrics(labels, [climatology for _ in test_rows]),
+        market=calculate_metrics(
+            [row.label for row in market_rows],
+            [row.market_probabilities for row in market_rows if row.market_probabilities is not None],
+        )
+        if market_rows
+        else None,
+    )
 
 
 def calculate_metrics(labels: list[str], predictions: list[tuple[float, float, float]]) -> Metrics:
@@ -213,8 +340,17 @@ def climatology_probabilities(rows: list[MatchRow]) -> tuple[float, float, float
     return tuple(sum(1 for row in rows if row.label == label) / len(rows) for label in LABELS)
 
 
-def model_probabilities(row: MatchRow) -> tuple[float, float, float]:
-    prediction = predict_match(row.features)
+def model_probabilities(
+    row: MatchRow,
+    *,
+    apply_market_blend: bool = False,
+    apply_calibration: bool = True,
+) -> tuple[float, float, float]:
+    prediction = predict_match(
+        row.features,
+        apply_market_blend=apply_market_blend,
+        apply_calibration=apply_calibration,
+    )
     return (prediction.home_win, prediction.draw, prediction.away_win)
 
 
@@ -232,6 +368,7 @@ def print_report(evaluations: Iterable[SeasonEvaluation]) -> None:
         print(f"  Train seasons: {', '.join(evaluation.train_seasons)}")
         print(f"  Test rows: {evaluation.test_rows}")
         _print_metric_block("Model", evaluation.model)
+        _print_metric_block("Blend", evaluation.blend)
         _print_metric_block("Climatology", evaluation.climatology)
         if evaluation.market is None:
             print("  Market: unavailable")
@@ -295,6 +432,22 @@ def _optional_float(value: object) -> float | None:
 
 def _to_bool(value: object) -> bool:
     return str(value).strip().lower() in {"1", "true", "yes", "y"}
+
+
+def _optional_bool(value: object | None) -> bool | None:
+    return None if value is None or str(value).strip() == "" else _to_bool(value)
+
+
+def _parse_date(value: object) -> date:
+    text = str(value)
+    for date_format in ("%Y-%m-%d", "%d/%m/%Y", "%d/%m/%y"):
+        try:
+            return datetime.strptime(text, date_format).date()
+        except ValueError:
+            continue
+    raise ValueError(f"Unsupported match date: {value}")
+
+
 
 
 def main(path: str) -> None:

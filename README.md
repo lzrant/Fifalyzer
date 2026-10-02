@@ -98,6 +98,8 @@ The match predictor keeps a stable `predict_match` Python contract for the API, 
 - normalized feature edges are combined into a strength score
 - expected home and away goals are calculated with positive exponential rates
 - home/draw/away probabilities come from an independent Poisson score matrix
+- predicted scorelines use the modal cell of the Dixon-Coles score matrix
+- rest effects saturate at seven days; gaps over 30 days are treated as missing and contribute a neutral rest edge
 - live match state adjusts expected goals by current score and elapsed time
 
 This keeps the prediction layer inspectable and deterministic while still giving probability outputs instead of hard labels.
@@ -109,7 +111,7 @@ cd data-ingestion
 python sync_sources.py --source football-data-uk --seasons 2223 2324 2425 2526 --output ../data/engineered_matches.csv
 ```
 
-The engineered rows include rolling form, rolling goals, rest days, shot-based expected-goals proxies, head-to-head history, and market-implied probabilities when odds columns are available.
+The engineered rows include rolling form, rolling goals, venue-specific home/away goals and shot rates, time-decayed team attack/defence ratings, rest days, shot-based expected-goals proxies, head-to-head history, and market-implied probabilities when odds columns are available. Venue-specific values and team ratings are calculated from matches before the fixture date; the fixture itself and later matches are never included.
 
 To evaluate the model on historical match rows:
 
@@ -120,10 +122,14 @@ python ml/evaluate.py data/engineered_matches.csv
 Expected CSV columns:
 
 ```text
-season,home_team_id,away_team_id,home_goals,away_goals,home_recent_form_score,away_recent_form_score,h2h_win_rate_home,home_avg_goals_scored,away_avg_goals_conceded,home_squad_fifa_avg,away_squad_fifa_avg,home_key_player_out,away_key_player_out,home_days_since_last_match,away_days_since_last_match,home_xg_per_game_rolling,away_xga_per_game_rolling
+season,home_team_id,away_team_id,home_goals,away_goals,home_recent_form_score,away_recent_form_score,h2h_win_rate_home,home_avg_goals_scored,away_avg_goals_conceded,home_squad_fifa_avg,away_squad_fifa_avg,home_key_player_out,away_key_player_out,home_days_since_last_match,away_days_since_last_match,home_xg_per_game_rolling,away_xga_per_game_rolling,home_venue_goals_scored_rolling,home_venue_goals_conceded_rolling,away_venue_goals_scored_rolling,away_venue_goals_conceded_rolling,home_venue_shots_for_rolling,home_venue_shots_against_rolling,away_venue_shots_for_rolling,away_venue_shots_against_rolling
 ```
 
 Optional `market_home_probability`, `market_draw_probability`, and `market_away_probability` columns enable the market-implied baseline. Evaluation uses walk-forward validation by season and reports log-loss, ranked probability score, class calibration rates, and 10-bin reliability tables for the model, climatology baseline, and market baseline when available.
+
+An optional `ml/market_blend_params.json` artifact can move model probabilities toward available market-implied probabilities. Its scalar weight is fitted on a validation season; predictions also expose model-minus-market divergence for transparency. This is model-market divergence, not betting advice.
+
+The optional `ml/calibration_params.json` artifact applies temperature scaling learned on a validation season. It also stores observed per-class reliability bins for `confidence_score` and an upset threshold selected by the best F1 score for actual underdog wins on that validation season. Without the artifact, the existing entropy confidence and `0.35` upset threshold remain unchanged.
 
 ## Data Honesty Rules
 

@@ -6,7 +6,8 @@ import contextlib
 import io
 import json
 from dataclasses import dataclass
-from math import exp, log
+from datetime import date, datetime
+from math import exp, factorial, log
 from pathlib import Path
 from typing import Iterable
 
@@ -19,14 +20,18 @@ except Exception:  # pragma: no cover - depends on local compiled scipy availabi
     minimize = None
 
 try:
-    from .math_model import BASE_AWAY_GOALS, BASE_HOME_GOALS, DEFAULT_DIXON_COLES_RHO, DEFAULT_WEIGHTS, FEATURE_NAMES, predict_outcome
+    from .math_model import BASE_AWAY_GOALS, BASE_HOME_GOALS, DEFAULT_DIXON_COLES_RHO, DEFAULT_WEIGHTS, FEATURE_NAMES, MAX_GOALS
     from .predictor import MatchFeatures, build_feature_vector
+    from .team_ratings import TeamMatch, TeamRating, walk_forward_ratings
 except ImportError:
-    from math_model import BASE_AWAY_GOALS, BASE_HOME_GOALS, DEFAULT_DIXON_COLES_RHO, DEFAULT_WEIGHTS, FEATURE_NAMES, predict_outcome
+    from math_model import BASE_AWAY_GOALS, BASE_HOME_GOALS, DEFAULT_DIXON_COLES_RHO, DEFAULT_WEIGHTS, FEATURE_NAMES, MAX_GOALS
     from predictor import MatchFeatures, build_feature_vector
+    from team_ratings import TeamMatch, TeamRating, walk_forward_ratings
 
 
 LABELS = ("home", "draw", "away")
+LABEL_INDEX = {label: index for index, label in enumerate(LABELS)}
+L2_CANDIDATES = (0.0, 1e-5, 1e-4, 1e-3, 1e-2, 5e-2)
 
 
 @dataclass(frozen=True)
@@ -35,6 +40,14 @@ class TrainingRow:
     label: str
     home_goals: int
     away_goals: int
+    season: str = ""
+
+
+@dataclass(frozen=True)
+class TrainingArrays:
+    features: np.ndarray
+    labels: np.ndarray
+    seasons: np.ndarray
 
 
 def optimize_weights(rows: Iterable[TrainingRow]) -> dict[str, object]:
@@ -45,40 +58,33 @@ def optimize_weights(rows: Iterable[TrainingRow]) -> dict[str, object]:
     - the Dixon-Coles rho low-score correlation parameter
     - the base home/away expected-goals rates
 
-    It cannot change the model form, invent interaction trees, or learn hidden
-    representations. The prediction path remains fully inspectable.
+    Probability calculations in this file are intentionally unrounded. The
+    public prediction path can round for display, but the training objective must
+    stay smooth for finite-difference optimizers.
     """
     training_rows = list(rows)
     if not training_rows:
         raise ValueError("No training rows supplied.")
-    if minimize is None:
-        return _optimize_base_rates(training_rows)
 
-    initial_params = np.concatenate(
-        [
-            DEFAULT_WEIGHTS,
-            np.array([DEFAULT_DIXON_COLES_RHO, log(BASE_HOME_GOALS), log(BASE_AWAY_GOALS)], dtype=float),
-        ]
-    )
-    bounds = [(-2.0, 2.0) for _ in DEFAULT_WEIGHTS] + [(-0.45, 0.25), (log(0.6), log(2.6)), (log(0.6), log(2.6))]
+    arrays = _to_arrays(training_rows)
+    l2_strength = choose_l2_strength(training_rows)
+    result = _fit_params(arrays, l2_strength=l2_strength)
+    optimized_weights = result["params"][: len(DEFAULT_WEIGHTS)]
+    optimized_rho = float(result["params"][len(DEFAULT_WEIGHTS)])
+    optimized_base_home_goals = float(exp(result["params"][len(DEFAULT_WEIGHTS) + 1]))
+    optimized_base_away_goals = float(exp(result["params"][len(DEFAULT_WEIGHTS) + 2]))
 
-    result = minimize(
-        _objective,
-        initial_params,
-        args=(training_rows,),
-        method="L-BFGS-B",
-        bounds=bounds,
-        options={"maxiter": 500, "ftol": 1e-9},
-    )
-
-    optimized_weights = result.x[: len(DEFAULT_WEIGHTS)]
-    optimized_rho = float(result.x[len(DEFAULT_WEIGHTS)])
-    optimized_base_home_goals = float(exp(result.x[len(DEFAULT_WEIGHTS) + 1]))
-    optimized_base_away_goals = float(exp(result.x[len(DEFAULT_WEIGHTS) + 2]))
     return {
-        "success": bool(result.success),
-        "message": str(result.message),
-        "log_loss": float(result.fun),
+        "success": bool(result["success"]),
+        "message": str(result["message"]),
+        "log_loss": float(log_loss_for_rows(
+            training_rows,
+            weights=optimized_weights,
+            rho=optimized_rho,
+            base_home_goals=optimized_base_home_goals,
+            base_away_goals=optimized_base_away_goals,
+        )),
+        "l2_strength": float(l2_strength),
         "rho": optimized_rho,
         "base_home_goals": optimized_base_home_goals,
         "base_away_goals": optimized_base_away_goals,
@@ -86,33 +92,98 @@ def optimize_weights(rows: Iterable[TrainingRow]) -> dict[str, object]:
     }
 
 
-def optimize_from_dataframe(dataframe) -> dict[str, object]:
-    """Optimize from a Pandas DataFrame-like object.
+def choose_l2_strength(rows: Iterable[TrainingRow], candidates: tuple[float, ...] = L2_CANDIDATES) -> float:
+    """Select L2 strength with walk-forward validation by season."""
+    all_rows = list(rows)
+    seasons = sorted({row.season for row in all_rows if row.season})
+    if len(seasons) < 2:
+        return 0.0
 
-    The function intentionally avoids importing pandas. Any object with
-    ``to_dict("records")`` works, which includes a normal pandas DataFrame.
-    """
-    records = dataframe.to_dict("records")
-    return optimize_weights(_training_rows_from_records(records))
+    scores: list[tuple[float, float]] = []
+    for candidate in candidates:
+        fold_losses: list[float] = []
+        for index, season in enumerate(seasons[1:], start=1):
+            train_rows = [row for row in all_rows if row.season in seasons[:index]]
+            validation_rows = [row for row in all_rows if row.season == season]
+            if not train_rows or not validation_rows:
+                continue
+            fit = _fit_params(_to_arrays(train_rows), l2_strength=candidate)
+            params = fit["params"]
+            fold_losses.append(_objective(params, _to_arrays(validation_rows), l2_strength=0.0))
+        if fold_losses:
+            scores.append((float(np.mean(fold_losses)), candidate))
+
+    if not scores:
+        return 0.0
+    return min(scores, key=lambda item: item[0])[1]
+
+
+def optimize_from_dataframe(dataframe) -> dict[str, object]:
+    """Optimize from a Pandas DataFrame-like object."""
+    return optimize_weights(_training_rows_from_records(dataframe.to_dict("records")))
 
 
 def load_training_rows(path: str | Path) -> list[TrainingRow]:
-    """Load a CSV produced by data-ingestion or another historical source.
-
-    Expected columns match ml/evaluate.py: goals, rolling form, rolling goals,
-    squad ratings, availability, rest days, and optional xG/xGA. Actual outcome
-    is derived from home_goals and away_goals.
-    """
     with Path(path).open(newline="", encoding="utf-8") as handle:
         return _training_rows_from_records(csv.DictReader(handle))
 
 
+def log_loss_for_rows(
+    rows: Iterable[TrainingRow],
+    *,
+    weights: np.ndarray | None = None,
+    rho: float = DEFAULT_DIXON_COLES_RHO,
+    base_home_goals: float = BASE_HOME_GOALS,
+    base_away_goals: float = BASE_AWAY_GOALS,
+) -> float:
+    arrays = _to_arrays(list(rows))
+    params = _params_from_values(
+        weights=DEFAULT_WEIGHTS if weights is None else weights,
+        rho=rho,
+        base_home_goals=base_home_goals,
+        base_away_goals=base_away_goals,
+    )
+    return _objective(params, arrays, l2_strength=0.0)
+
+
+def result_to_params(result: dict[str, object]) -> tuple[np.ndarray, float, float, float]:
+    weights = np.array([float(result["weights"][name]) for name in FEATURE_NAMES], dtype=float)
+    return (
+        weights,
+        float(result["rho"]),
+        float(result["base_home_goals"]),
+        float(result["base_away_goals"]),
+    )
+
+
 def _training_rows_from_records(records: Iterable[dict[str, object]]) -> list[TrainingRow]:
+    records = list(records)
+    squad_ratings_informative = all(
+        len({float(row[key]) for row in records if _optional_float(row.get(key)) is not None}) > 1
+        for key in ("home_squad_fifa_avg", "away_squad_fifa_avg")
+    )
+    key_player_data_informative = any(
+        _to_bool(row.get("home_key_player_out", False)) or _to_bool(row.get("away_key_player_out", False))
+        for row in records
+    )
+    rating_snapshots = walk_forward_ratings(
+        [
+            TeamMatch(
+                date=_parse_date(row.get("date", "")),
+                home_team=str(row.get("home_team_id", row.get("home_team", "home"))),
+                away_team=str(row.get("away_team_id", row.get("away_team", "away"))),
+                home_goals=int(row["home_goals"]),
+                away_goals=int(row["away_goals"]),
+            )
+            for row in records
+        ]
+    )
     rows: list[TrainingRow] = []
-    for row in records:
+    for row, snapshot in zip(records, rating_snapshots):
         home_goals = int(row["home_goals"])
         away_goals = int(row["away_goals"])
-        label = _label(home_goals, away_goals)
+        home_rating = snapshot.get(str(row.get("home_team_id", row.get("home_team", "home"))), TeamRating())
+        away_rating = snapshot.get(str(row.get("away_team_id", row.get("away_team", "away"))), TeamRating())
         features = MatchFeatures(
             home_recent_form_score=float(row["home_recent_form_score"]),
             away_recent_form_score=float(row["away_recent_form_score"]),
@@ -127,98 +198,231 @@ def _training_rows_from_records(records: Iterable[dict[str, object]]) -> list[Tr
             away_days_since_last_match=int(row["away_days_since_last_match"]),
             home_xg_per_game_rolling=_optional_float(row.get("home_xg_per_game_rolling")),
             away_xga_per_game_rolling=_optional_float(row.get("away_xga_per_game_rolling")),
+            home_venue_goals_scored_rolling=_optional_float(row.get("home_venue_goals_scored_rolling")),
+            home_venue_goals_conceded_rolling=_optional_float(row.get("home_venue_goals_conceded_rolling")),
+            away_venue_goals_scored_rolling=_optional_float(row.get("away_venue_goals_scored_rolling")),
+            away_venue_goals_conceded_rolling=_optional_float(row.get("away_venue_goals_conceded_rolling")),
+            home_venue_shots_for_rolling=_optional_float(row.get("home_venue_shots_for_rolling")),
+            home_venue_shots_against_rolling=_optional_float(row.get("home_venue_shots_against_rolling")),
+            away_venue_shots_for_rolling=_optional_float(row.get("away_venue_shots_for_rolling")),
+            away_venue_shots_against_rolling=_optional_float(row.get("away_venue_shots_against_rolling")),
+            squad_ratings_informative=squad_ratings_informative,
+            key_player_data_informative=key_player_data_informative,
+            home_team_attack_rating=home_rating.attack,
+            home_team_defense_rating=home_rating.defence,
+            away_team_attack_rating=away_rating.attack,
+            away_team_defense_rating=away_rating.defence,
+            team_ratings_informative=home_rating.matches >= 3 and away_rating.matches >= 3,
         )
         rows.append(
             TrainingRow(
                 feature_vector=build_feature_vector(features),
-                label=label,
+                label=_label(home_goals, away_goals),
                 home_goals=home_goals,
                 away_goals=away_goals,
+                season=str(row.get("season", "")),
             )
         )
     return rows
 
 
-def _objective(params: np.ndarray, rows: list[TrainingRow]) -> float:
+def _fit_params(arrays: TrainingArrays, *, l2_strength: float) -> dict[str, object]:
+    initial_params = _params_from_values(
+        weights=DEFAULT_WEIGHTS,
+        rho=DEFAULT_DIXON_COLES_RHO,
+        base_home_goals=BASE_HOME_GOALS,
+        base_away_goals=BASE_AWAY_GOALS,
+    )
+    bounds = [(-2.0, 2.0) for _ in DEFAULT_WEIGHTS] + [
+        (-0.45, 0.25),
+        (log(0.6), log(2.6)),
+        (log(0.6), log(2.6)),
+    ]
+
+    if minimize is not None:
+        result = minimize(
+            _objective,
+            initial_params,
+            args=(arrays, l2_strength),
+            method="L-BFGS-B",
+            bounds=bounds,
+            options={"maxiter": 500, "ftol": 1e-10},
+        )
+        return {
+            "success": bool(result.success),
+            "message": str(result.message),
+            "params": np.asarray(result.x, dtype=float),
+        }
+
+    return _coordinate_descent(initial_params, arrays, l2_strength=l2_strength, bounds=bounds)
+
+
+def _coordinate_descent(
+    initial_params: np.ndarray,
+    arrays: TrainingArrays,
+    *,
+    l2_strength: float,
+    bounds: list[tuple[float, float]],
+) -> dict[str, object]:
+    """Deterministic fallback when SciPy is unavailable.
+
+    It is deliberately simple, but it still optimizes the same vectorized,
+    unrounded objective and can move feature weights.
+    """
+    params = initial_params.copy()
+    best = _objective(params, arrays, l2_strength)
+    for step in (0.16, 0.08, 0.04, 0.02, 0.01):
+        improved = True
+        while improved:
+            improved = False
+            for index, (lower, upper) in enumerate(bounds):
+                for direction in (-1.0, 1.0):
+                    candidate = params.copy()
+                    candidate[index] = float(np.clip(candidate[index] + direction * step, lower, upper))
+                    value = _objective(candidate, arrays, l2_strength)
+                    if value + 1e-12 < best:
+                        params = candidate
+                        best = value
+                        improved = True
+    return {
+        "success": True,
+        "message": "scipy unavailable; optimized vectorized objective with deterministic coordinate descent",
+        "params": params,
+    }
+
+
+def _objective(params: np.ndarray, arrays: TrainingArrays, l2_strength: float) -> float:
+    probabilities = _predict_probabilities(params, arrays.features)
+    selected = np.clip(probabilities[np.arange(arrays.labels.size), arrays.labels], 1e-15, 1.0)
+    log_loss = float(-np.mean(np.log(selected)))
+    regularization = float(l2_strength * np.sum((params[: len(DEFAULT_WEIGHTS)] - DEFAULT_WEIGHTS) ** 2))
+    return log_loss + regularization
+
+
+def _predict_probabilities(params: np.ndarray, features: np.ndarray) -> np.ndarray:
     weights = params[: len(DEFAULT_WEIGHTS)]
     rho = float(params[len(DEFAULT_WEIGHTS)])
     base_home_goals = float(exp(params[len(DEFAULT_WEIGHTS) + 1]))
     base_away_goals = float(exp(params[len(DEFAULT_WEIGHTS) + 2]))
-    total = 0.0
-    for row in rows:
-        prediction = predict_outcome(
-            row.feature_vector,
-            weights=weights,
-            rho=rho,
-            base_home_goals=base_home_goals,
-            base_away_goals=base_away_goals,
-        )
-        probability = max(prediction.probabilities[row.label], 1e-15)
-        total -= np.log(probability)
 
-    # Tiny L2 regularization keeps optimized coefficients near the transparent
-    # prior unless historical data provides enough evidence to move them.
-    regularization = 0.002 * float(np.sum((weights - DEFAULT_WEIGHTS) ** 2))
-    return total / len(rows) + regularization
+    home_lambda, away_lambda = _expected_goals_batch(features, weights, base_home_goals, base_away_goals)
+    return _dixon_coles_outcome_probabilities_batch(home_lambda, away_lambda, rho)
 
 
-def _optimize_base_rates(rows: list[TrainingRow]) -> dict[str, object]:
-    """Pure-Python fallback when scipy's compiled optimizer is unavailable.
+def _expected_goals_batch(
+    features: np.ndarray,
+    weights: np.ndarray,
+    base_home_goals: float,
+    base_away_goals: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    idx = {name: index for index, name in enumerate(FEATURE_NAMES)}
+    v = features
+    w = weights
+    live_goal_state = v[:, idx["live_goal_state"]]
+    live_home_goals = np.maximum(v[:, idx["live_home_goals"]], 0.0)
+    live_away_goals = np.maximum(v[:, idx["live_away_goals"]], 0.0)
+    live_time_pressure = np.clip(v[:, idx["live_time_pressure"]], 0.0, 1.0)
+    home_trailing = np.where(live_goal_state < 0, np.abs(live_goal_state), -0.35 * np.abs(live_goal_state))
+    away_trailing = np.where(live_goal_state > 0, np.abs(live_goal_state), -0.35 * np.abs(live_goal_state))
+    home_trailing = np.where(live_goal_state == 0, 0.0, home_trailing)
+    away_trailing = np.where(live_goal_state == 0, 0.0, away_trailing)
 
-    This keeps calibration usable in lightweight local environments. It fixes
-    transparent feature weights at their priors and fits the base rates/rho
-    against aggregate training-set outcome rates.
-    """
-    observed_rates = np.array([sum(1 for row in rows if row.label == label) / len(rows) for label in LABELS], dtype=float)
-    base_home = sum(row.home_goals for row in rows) / len(rows)
-    base_away = sum(row.away_goals for row in rows) / len(rows)
-    rho = DEFAULT_DIXON_COLES_RHO
-    best = (float("inf"), base_home, base_away, rho)
+    home_attack = (
+        w[idx["home_attack_form"]] * v[:, idx["home_attack_form"]]
+        + w[idx["home_attack_goals"]] * v[:, idx["home_attack_goals"]]
+        + w[idx["home_attack_xg"]] * v[:, idx["home_attack_xg"]]
+        + w[idx["home_attack_squad"]] * v[:, idx["home_attack_squad"]]
+        + w[idx["h2h_home_edge"]] * v[:, idx["h2h_home_edge"]]
+        + w[idx["home_availability"]] * v[:, idx["home_availability"]]
+        + w[idx["fatigue_edge"]] * v[:, idx["fatigue_edge"]]
+        + w[idx["home_advantage"]] * v[:, idx["home_advantage"]]
+        + w[idx["live_goal_state"]] * live_goal_state
+        + w[idx["live_time_pressure"]] * live_time_pressure * home_trailing
+        + w[idx["home_team_attack_rating"]] * v[:, idx["home_team_attack_rating"]]
+    )
+    away_defense = (
+        w[idx["away_defense_form"]] * v[:, idx["away_defense_form"]]
+        + w[idx["away_defense_goals_allowed"]] * v[:, idx["away_defense_goals_allowed"]]
+        + w[idx["away_defense_xga"]] * v[:, idx["away_defense_xga"]]
+        + w[idx["away_defense_squad"]] * v[:, idx["away_defense_squad"]]
+        - w[idx["away_availability"]] * v[:, idx["away_availability"]]
+        + w[idx["away_team_defense_rating"]] * v[:, idx["away_team_defense_rating"]]
+    )
+    away_attack = (
+        w[idx["away_attack_form"]] * v[:, idx["away_attack_form"]]
+        + w[idx["away_attack_goals"]] * v[:, idx["away_attack_goals"]]
+        + w[idx["away_attack_xg"]] * v[:, idx["away_attack_xg"]]
+        + w[idx["away_attack_squad"]] * v[:, idx["away_attack_squad"]]
+        - w[idx["h2h_home_edge"]] * v[:, idx["h2h_home_edge"]]
+        + w[idx["away_availability"]] * v[:, idx["away_availability"]]
+        - w[idx["fatigue_edge"]] * v[:, idx["fatigue_edge"]]
+        - w[idx["home_advantage"]] * v[:, idx["home_advantage"]]
+        - w[idx["live_goal_state"]] * live_goal_state
+        + w[idx["live_time_pressure"]] * live_time_pressure * away_trailing
+        + w[idx["away_team_attack_rating"]] * v[:, idx["away_team_attack_rating"]]
+    )
+    home_defense = (
+        w[idx["home_defense_form"]] * v[:, idx["home_defense_form"]]
+        + w[idx["home_defense_goals_allowed"]] * v[:, idx["home_defense_goals_allowed"]]
+        + w[idx["home_defense_xga"]] * v[:, idx["home_defense_xga"]]
+        + w[idx["home_defense_squad"]] * v[:, idx["home_defense_squad"]]
+        - w[idx["home_availability"]] * v[:, idx["home_availability"]]
+        + w[idx["home_team_defense_rating"]] * v[:, idx["home_team_defense_rating"]]
+    )
 
-    for goal_width, rho_width in ((0.06, 0.08), (0.03, 0.04), (0.015, 0.015)):
-        home_candidates = [max(0.6, base_home + offset * goal_width) for offset in (-1, 0, 1)]
-        away_candidates = [max(0.6, base_away + offset * goal_width) for offset in (-1, 0, 1)]
-        rho_candidates = [_clamp(rho + offset * rho_width, -0.45, 0.25) for offset in (-2, -1, 0, 1, 2)]
-        for candidate_home in home_candidates:
-            for candidate_away in away_candidates:
-                for candidate_rho in rho_candidates:
-                    predicted_rates = _mean_predicted_rates(rows, candidate_home, candidate_away, candidate_rho)
-                    error = float(np.max(np.abs(predicted_rates - observed_rates)))
-                    if error < best[0]:
-                        best = (error, candidate_home, candidate_away, candidate_rho)
-        _, base_home, base_away, rho = best
+    home_lambda = base_home_goals * np.exp(home_attack - away_defense)
+    away_lambda = base_away_goals * np.exp(away_attack - home_defense)
+    remaining_share = np.maximum(0.05, np.square(1.0 - live_time_pressure))
+    is_live = live_time_pressure > 0
+    home_lambda = np.where(is_live, home_lambda * remaining_share + live_home_goals, home_lambda)
+    away_lambda = np.where(is_live, away_lambda * remaining_share + live_away_goals, away_lambda)
+    return np.clip(home_lambda, 0.05, 6.5), np.clip(away_lambda, 0.05, 6.5)
 
-    params = np.concatenate(
+
+def _dixon_coles_outcome_probabilities_batch(home_lambda: np.ndarray, away_lambda: np.ndarray, rho: float) -> np.ndarray:
+    goals = np.arange(MAX_GOALS + 1, dtype=float)
+    factorials = np.array([factorial(int(goal)) for goal in goals], dtype=float)
+    home_pmf = np.exp(-home_lambda[:, None]) * np.power(home_lambda[:, None], goals[None, :]) / factorials[None, :]
+    away_pmf = np.exp(-away_lambda[:, None]) * np.power(away_lambda[:, None], goals[None, :]) / factorials[None, :]
+    matrix = home_pmf[:, :, None] * away_pmf[:, None, :]
+
+    matrix[:, 0, 0] *= 1 - home_lambda * away_lambda * rho
+    matrix[:, 0, 1] *= 1 + home_lambda * rho
+    matrix[:, 1, 0] *= 1 + away_lambda * rho
+    matrix[:, 1, 1] *= 1 - rho
+    matrix = np.maximum(matrix, 0.0)
+    matrix /= np.maximum(matrix.sum(axis=(1, 2), keepdims=True), 1e-15)
+
+    home = np.tril(matrix, -1).sum(axis=(1, 2))
+    draw = np.einsum("nii->n", matrix)
+    away = np.triu(matrix, 1).sum(axis=(1, 2))
+    total = np.maximum(home + draw + away, 1e-15)
+    return np.column_stack([home / total, draw / total, away / total])
+
+
+def _to_arrays(rows: list[TrainingRow]) -> TrainingArrays:
+    if not rows:
+        raise ValueError("No rows supplied.")
+    return TrainingArrays(
+        features=np.vstack([row.feature_vector for row in rows]).astype(float),
+        labels=np.array([LABEL_INDEX[row.label] for row in rows], dtype=int),
+        seasons=np.array([row.season for row in rows], dtype=str),
+    )
+
+
+def _params_from_values(
+    *,
+    weights: np.ndarray,
+    rho: float,
+    base_home_goals: float,
+    base_away_goals: float,
+) -> np.ndarray:
+    return np.concatenate(
         [
-            DEFAULT_WEIGHTS,
-            np.array([rho, log(base_home), log(base_away)], dtype=float),
+            np.asarray(weights, dtype=float),
+            np.array([rho, log(base_home_goals), log(base_away_goals)], dtype=float),
         ]
     )
-    return {
-        "success": True,
-        "message": "scipy unavailable; calibrated base rates and rho with pure-Python aggregate-rate search",
-        "log_loss": float(_objective(params, rows)),
-        "rho": float(rho),
-        "base_home_goals": float(base_home),
-        "base_away_goals": float(base_away),
-        "weights": {name: float(weight) for name, weight in zip(FEATURE_NAMES, DEFAULT_WEIGHTS)},
-    }
-
-
-def _mean_predicted_rates(rows: list[TrainingRow], base_home_goals: float, base_away_goals: float, rho: float) -> np.ndarray:
-    sums = np.zeros(len(LABELS), dtype=float)
-    for row in rows:
-        prediction = predict_outcome(
-            row.feature_vector,
-            weights=DEFAULT_WEIGHTS,
-            rho=rho,
-            base_home_goals=base_home_goals,
-            base_away_goals=base_away_goals,
-        )
-        sums[0] += prediction.probabilities["home"]
-        sums[1] += prediction.probabilities["draw"]
-        sums[2] += prediction.probabilities["away"]
-    return sums / len(rows)
 
 
 def _label(home_goals: int, away_goals: int) -> str:
@@ -233,14 +437,24 @@ def _to_bool(value: object) -> bool:
     return str(value).strip().lower() in {"1", "true", "yes", "y"}
 
 
+def _optional_bool(value: object | None) -> bool | None:
+    return None if value is None or str(value).strip() == "" else _to_bool(value)
+
+
 def _optional_float(value: object) -> float | None:
     if value in (None, ""):
         return None
     return float(value)
 
 
-def _clamp(value: float, minimum: float, maximum: float) -> float:
-    return min(max(value, minimum), maximum)
+def _parse_date(value: object) -> date:
+    text = str(value)
+    for date_format in ("%Y-%m-%d", "%d/%m/%Y", "%d/%m/%y"):
+        try:
+            return datetime.strptime(text, date_format).date()
+        except ValueError:
+            continue
+    raise ValueError(f"Unsupported match date: {value}")
 
 
 def main() -> None:
@@ -253,6 +467,7 @@ def main() -> None:
     print(f"success: {result['success']}")
     print(f"message: {result['message']}")
     print(f"log_loss: {result['log_loss']:.6f}")
+    print(f"l2_strength: {result['l2_strength']:.6g}")
     print(f"rho: {result['rho']:.6f}")
     print(f"base_home_goals: {result['base_home_goals']:.6f}")
     print(f"base_away_goals: {result['base_away_goals']:.6f}")

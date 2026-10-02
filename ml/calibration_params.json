@@ -1,0 +1,193 @@
+{
+  "temperature": 1.1400000000000001,
+  "reliability_bins": {
+    "home": [
+      {
+        "lower": 0.0,
+        "upper": 0.1,
+        "count": 2,
+        "observed_rate": 0.0
+      },
+      {
+        "lower": 0.1,
+        "upper": 0.2,
+        "count": 17,
+        "observed_rate": 0.058823529411764705
+      },
+      {
+        "lower": 0.2,
+        "upper": 0.3,
+        "count": 58,
+        "observed_rate": 0.1724137931034483
+      },
+      {
+        "lower": 0.3,
+        "upper": 0.4,
+        "count": 83,
+        "observed_rate": 0.3132530120481928
+      },
+      {
+        "lower": 0.4,
+        "upper": 0.5,
+        "count": 84,
+        "observed_rate": 0.5
+      },
+      {
+        "lower": 0.5,
+        "upper": 0.6,
+        "count": 65,
+        "observed_rate": 0.4307692307692308
+      },
+      {
+        "lower": 0.6,
+        "upper": 0.7,
+        "count": 43,
+        "observed_rate": 0.627906976744186
+      },
+      {
+        "lower": 0.7,
+        "upper": 0.8,
+        "count": 17,
+        "observed_rate": 0.7058823529411765
+      },
+      {
+        "lower": 0.8,
+        "upper": 0.9,
+        "count": 8,
+        "observed_rate": 1.0
+      },
+      {
+        "lower": 0.9,
+        "upper": 1.0,
+        "count": 0,
+        "observed_rate": 0.5
+      }
+    ],
+    "draw": [
+      {
+        "lower": 0.0,
+        "upper": 0.1,
+        "count": 6,
+        "observed_rate": 0.0
+      },
+      {
+        "lower": 0.1,
+        "upper": 0.2,
+        "count": 57,
+        "observed_rate": 0.19298245614035087
+      },
+      {
+        "lower": 0.2,
+        "upper": 0.3,
+        "count": 314,
+        "observed_rate": 0.25796178343949044
+      },
+      {
+        "lower": 0.3,
+        "upper": 0.4,
+        "count": 0,
+        "observed_rate": 0.5
+      },
+      {
+        "lower": 0.4,
+        "upper": 0.5,
+        "count": 0,
+        "observed_rate": 0.5
+      },
+      {
+        "lower": 0.5,
+        "upper": 0.6,
+        "count": 0,
+        "observed_rate": 0.5
+      },
+      {
+        "lower": 0.6,
+        "upper": 0.7,
+        "count": 0,
+        "observed_rate": 0.5
+      },
+      {
+        "lower": 0.7,
+        "upper": 0.8,
+        "count": 0,
+        "observed_rate": 0.5
+      },
+      {
+        "lower": 0.8,
+        "upper": 0.9,
+        "count": 0,
+        "observed_rate": 0.5
+      },
+      {
+        "lower": 0.9,
+        "upper": 1.0,
+        "count": 0,
+        "observed_rate": 0.5
+      }
+    ],
+    "away": [
+      {
+        "lower": 0.0,
+        "upper": 0.1,
+        "count": 16,
+        "observed_rate": 0.125
+      },
+      {
+        "lower": 0.1,
+        "upper": 0.2,
+        "count": 65,
+        "observed_rate": 0.16923076923076924
+      },
+      {
+        "lower": 0.2,
+        "upper": 0.3,
+        "count": 91,
+        "observed_rate": 0.25274725274725274
+      },
+      {
+        "lower": 0.3,
+        "upper": 0.4,
+        "count": 100,
+        "observed_rate": 0.32
+      },
+      {
+        "lower": 0.4,
+        "upper": 0.5,
+        "count": 53,
+        "observed_rate": 0.5094339622641509
+      },
+      {
+        "lower": 0.5,
+        "upper": 0.6,
+        "count": 36,
+        "observed_rate": 0.6111111111111112
+      },
+      {
+        "lower": 0.6,
+        "upper": 0.7,
+        "count": 12,
+        "observed_rate": 0.9166666666666666
+      },
+      {
+        "lower": 0.7,
+        "upper": 0.8,
+        "count": 4,
+        "observed_rate": 0.75
+      },
+      {
+        "lower": 0.8,
+        "upper": 0.9,
+        "count": 0,
+        "observed_rate": 0.5
+      },
+      {
+        "lower": 0.9,
+        "upper": 1.0,
+        "count": 0,
+        "observed_rate": 0.5
+      }
+    ]
+  },
+  "upset_threshold": 0.0385,
+  "validation_season": "2425"
+}

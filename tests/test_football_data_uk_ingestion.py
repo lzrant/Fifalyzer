@@ -34,6 +34,44 @@ def test_engineers_public_csv_rows_into_model_features() -> None:
     assert rows[0]["home_team_id"]
     assert 0 <= rows[0]["home_recent_form_score"] <= 1
     assert "market_home_probability" in rows[0]
+    assert "home_venue_goals_scored_rolling" in rows[0]
+    assert rows[0]["home_venue_goals_scored_rolling"] is not None
+
+
+def test_venue_rolls_exclude_fixture_result_and_all_later_matches() -> None:
+    raw_rows = [
+        _row("01/08/23", "A", "B", 2, 0, 12, 4, 5, 1),
+        _row("03/08/23", "C", "A", 0, 1, 4, 8, 1, 3),
+        _row("05/08/23", "A", "D", 1, 1, 10, 9, 3, 2),
+        _row("07/08/23", "E", "A", 0, 2, 5, 11, 2, 4),
+        _row("09/08/23", "A", "F", 3, 0, 16, 3, 7, 1),
+        _row("11/08/23", "G", "A", 1, 1, 8, 8, 3, 2),
+        _row("02/08/23", "H", "J", 1, 0, 9, 5, 3, 2),
+        _row("06/08/23", "H", "K", 0, 2, 7, 13, 2, 5),
+        _row("10/08/23", "H", "L", 2, 1, 15, 8, 6, 3),
+        _row("13/08/23", "A", "I", 0, 3, 3, 16, 1, 7),
+        _row("13/08/23", "A", "H", 2, 1, 14, 7, 5, 3),
+    ]
+    own_changed = [dict(row) for row in raw_rows]
+    target = next(row for row in own_changed if row["Date"] == "13/08/23" and row["AwayTeam"] == "H")
+    target["FTHG"] = "0"
+    target["FTAG"] = "4"
+    future_changed = [dict(row) for row in raw_rows] + [
+        _row("15/08/23", "A", "I", 0, 5, 2, 19, 1, 8)
+    ]
+
+    original = _find_fixture_features(football_data_uk.engineer_match_features(raw_rows), "13/08/23")
+    changed_own = _find_fixture_features(football_data_uk.engineer_match_features(own_changed), "13/08/23")
+    changed_future = _find_fixture_features(football_data_uk.engineer_match_features(future_changed), "13/08/23")
+    feature_columns = [key for key in original if key not in {"home_goals", "away_goals"}]
+
+    assert original["home_venue_goals_scored_rolling"] is not None
+    assert {key: original[key] for key in feature_columns} == {key: changed_own[key] for key in feature_columns}
+    assert {key: original[key] for key in feature_columns} == {key: changed_future[key] for key in feature_columns}
+
+
+def _find_fixture_features(rows: list[dict[str, object]], date: str) -> dict[str, object]:
+    return next(row for row in rows if row["date"] == f"2023-{date[3:5]}-{date[:2]}")
 
 
 def _row(

@@ -38,6 +38,12 @@ FEATURE_NAMES = (
     "home_advantage",
     "live_goal_state",
     "live_time_pressure",
+    "home_team_attack_rating",
+    "home_team_defense_rating",
+    "away_team_attack_rating",
+    "away_team_defense_rating",
+    "live_home_goals",
+    "live_away_goals",
 )
 
 # Default interpretable coefficients. They are not fitted black-box parameters:
@@ -69,6 +75,12 @@ DEFAULT_WEIGHTS = np.array(
         0.00,  # home_advantage; base home/away goal rates already encode venue advantage.
         0.22,  # live_goal_state
         0.10,  # live_time_pressure
+        0.45,  # home_team_attack_rating
+        0.45,  # home_team_defense_rating
+        0.45,  # away_team_attack_rating
+        0.45,  # away_team_defense_rating
+        0.00,  # live_home_goals; state offset, not a log-rate feature
+        0.00,  # live_away_goals; state offset, not a log-rate feature
     ],
     dtype=float,
 )
@@ -149,7 +161,23 @@ def predict_outcome(
         base_home_goals=clean_base_home,
         base_away_goals=clean_base_away,
     )
-    probabilities = poisson_outcome_probabilities(expected_home, expected_away, rho=clean_rho)
+    current_home_goals, current_away_goals = _current_score(clean_vector)
+    if current_home_goals or current_away_goals or _as_feature_dict(clean_vector)["live_time_pressure"] > 0:
+        remaining_home, remaining_away = remaining_expected_goals(
+            clean_vector,
+            components,
+            base_home_goals=clean_base_home,
+            base_away_goals=clean_base_away,
+        )
+        probabilities = poisson_outcome_probabilities(
+            remaining_home,
+            remaining_away,
+            rho=clean_rho,
+            home_goals=current_home_goals,
+            away_goals=current_away_goals,
+        )
+    else:
+        probabilities = poisson_outcome_probabilities(expected_home, expected_away, rho=clean_rho)
     confidence = entropy_confidence(probabilities, missing_critical_data=missing_critical_data)
 
     return ModelPrediction(
@@ -185,6 +213,7 @@ def component_scores(feature_vector: np.ndarray, weights: np.ndarray | None = No
         + coefficients["home_advantage"] * values["home_advantage"]
         + coefficients["live_goal_state"] * values["live_goal_state"]
         + coefficients["live_time_pressure"] * values["live_time_pressure"] * _trailing_team_multiplier(values["live_goal_state"], home=True)
+        + coefficients["home_team_attack_rating"] * values["home_team_attack_rating"]
     )
     away_defense_score = (
         coefficients["away_defense_form"] * values["away_defense_form"]
@@ -192,6 +221,7 @@ def component_scores(feature_vector: np.ndarray, weights: np.ndarray | None = No
         + coefficients["away_defense_xga"] * values["away_defense_xga"]
         + coefficients["away_defense_squad"] * values["away_defense_squad"]
         - coefficients["away_availability"] * values["away_availability"]
+        + coefficients["away_team_defense_rating"] * values["away_team_defense_rating"]
     )
     away_attack_score = (
         coefficients["away_attack_form"] * values["away_attack_form"]
@@ -204,6 +234,7 @@ def component_scores(feature_vector: np.ndarray, weights: np.ndarray | None = No
         - coefficients["home_advantage"] * values["home_advantage"]
         - coefficients["live_goal_state"] * values["live_goal_state"]
         + coefficients["live_time_pressure"] * values["live_time_pressure"] * _trailing_team_multiplier(values["live_goal_state"], home=False)
+        + coefficients["away_team_attack_rating"] * values["away_team_attack_rating"]
     )
     home_defense_score = (
         coefficients["home_defense_form"] * values["home_defense_form"]
@@ -211,6 +242,7 @@ def component_scores(feature_vector: np.ndarray, weights: np.ndarray | None = No
         + coefficients["home_defense_xga"] * values["home_defense_xga"]
         + coefficients["home_defense_squad"] * values["home_defense_squad"]
         - coefficients["home_availability"] * values["home_availability"]
+        + coefficients["home_team_defense_rating"] * values["home_team_defense_rating"]
     )
 
     return ComponentScores(
@@ -235,22 +267,47 @@ def expected_goals(
     home_lambda = base_goals * exp(home_attack_score - away_defense_score)
     away_lambda = base_goals * exp(away_attack_score - home_defense_score)
 
-    Live states then shrink remaining open-play goal expectation as time passes
-    and add the goals that have already happened to the final-score lambda.
+    Live states return final expected goals as current score plus remaining
+    expected goals. The probability path below keeps those quantities separate
+    so the Dixon-Coles matrix is built over remaining goals only.
+    """
+    remaining_home, remaining_away = remaining_expected_goals(
+        feature_vector,
+        scores,
+        base_home_goals=base_home_goals,
+        base_away_goals=base_away_goals,
+    )
+    current_home_goals, current_away_goals = _current_score(feature_vector)
+    return (
+        _clamp(remaining_home + current_home_goals, 0.05, 6.5),
+        _clamp(remaining_away + current_away_goals, 0.05, 6.5),
+    )
+
+
+def remaining_expected_goals(
+    feature_vector: np.ndarray,
+    scores: ComponentScores,
+    *,
+    base_home_goals: float = BASE_HOME_GOALS,
+    base_away_goals: float = BASE_AWAY_GOALS,
+) -> tuple[float, float]:
+    """Return expected goals from now until full time.
+
+    ``live_time_pressure`` retains its non-linear late-match shape and acts as
+    the remaining-time share; the actual score is never added to these rates.
     """
     values = _as_feature_dict(feature_vector)
-    live_goal_state = values["live_goal_state"]
     live_time_pressure = _clamp(values["live_time_pressure"], 0.0, 1.0)
 
     home_lambda = base_home_goals * exp(scores.home_attack_score - scores.away_defense_score)
     away_lambda = base_away_goals * exp(scores.away_attack_score - scores.home_defense_score)
 
     if live_time_pressure > 0:
-        remaining_share = max(0.12, 1.0 - live_time_pressure * 0.72)
+        # Keep the existing exponential time-pressure curve, then square its
+        # remaining fraction so late-match probabilities use residual goals.
+        remaining_share = max(0.05, (1.0 - live_time_pressure) ** 2)
         home_lambda *= remaining_share
         away_lambda *= remaining_share
-        home_lambda += max(live_goal_state, 0.0)
-        away_lambda += max(-live_goal_state, 0.0)
 
     return (_clamp(home_lambda, 0.05, 6.5), _clamp(away_lambda, 0.05, 6.5))
 
@@ -283,6 +340,8 @@ def poisson_outcome_probabilities(
     away_lambda: float,
     *,
     rho: float = DEFAULT_DIXON_COLES_RHO,
+    home_goals: int = 0,
+    away_goals: int = 0,
 ) -> dict[str, float]:
     """Return Home/Draw/Away probabilities from a Dixon-Coles score matrix.
 
@@ -292,19 +351,58 @@ def poisson_outcome_probabilities(
     0-0, 1-0, 0-1, and 1-1.
     """
     score_matrix = dixon_coles_score_matrix(home_lambda, away_lambda, rho=rho)
+    raw = raw_outcome_probabilities_from_matrix(
+        score_matrix,
+        home_goal_offset=home_goals,
+        away_goal_offset=away_goals,
+    )
 
-    home = float(np.tril(score_matrix, -1).sum())
-    draw = float(np.trace(score_matrix))
-    away = float(np.triu(score_matrix, 1).sum())
-    total = home + draw + away
-
-    home_probability = round(home / total, 4)
-    draw_probability = round(draw / total, 4)
+    home_probability = round(raw["home"], 4)
+    draw_probability = round(raw["draw"], 4)
     away_probability = round(1.0 - home_probability - draw_probability, 4)
     return {
         "home": home_probability,
         "draw": draw_probability,
         "away": away_probability,
+    }
+
+
+def raw_poisson_outcome_probabilities(
+    home_lambda: float,
+    away_lambda: float,
+    *,
+    rho: float = DEFAULT_DIXON_COLES_RHO,
+) -> dict[str, float]:
+    """Return unrounded H/D/A probabilities for calibration and scoring.
+
+    Public API responses intentionally round probabilities for readability, but
+    optimizers need a smooth objective. This path preserves full floating-point
+    precision while using the same Dixon-Coles Poisson score matrix.
+    """
+    return raw_outcome_probabilities_from_matrix(
+        dixon_coles_score_matrix(home_lambda, away_lambda, rho=rho)
+    )
+
+
+def raw_outcome_probabilities_from_matrix(
+    score_matrix: np.ndarray,
+    *,
+    home_goal_offset: int = 0,
+    away_goal_offset: int = 0,
+) -> dict[str, float]:
+    remaining_home, remaining_away = np.indices(score_matrix.shape)
+    final_home = remaining_home + home_goal_offset
+    final_away = remaining_away + away_goal_offset
+    home = float(score_matrix[final_home > final_away].sum())
+    draw = float(score_matrix[final_home == final_away].sum())
+    away = float(score_matrix[final_home < final_away].sum())
+    total = home + draw + away
+    if total <= 0:
+        return {"home": 1 / 3, "draw": 1 / 3, "away": 1 / 3}
+    return {
+        "home": home / total,
+        "draw": draw / total,
+        "away": away / total,
     }
 
 
@@ -334,6 +432,21 @@ def dixon_coles_score_matrix(
     if matrix_total <= 0:
         return np.full((max_goals + 1, max_goals + 1), 1 / ((max_goals + 1) ** 2))
     return matrix / matrix_total
+
+
+def modal_scoreline(
+    home_lambda: float,
+    away_lambda: float,
+    *,
+    rho: float = DEFAULT_DIXON_COLES_RHO,
+    max_goals: int = MAX_GOALS,
+    home_goal_offset: int = 0,
+    away_goal_offset: int = 0,
+) -> tuple[int, int]:
+    """Return the most probable final score from a Dixon-Coles score matrix."""
+    matrix = dixon_coles_score_matrix(home_lambda, away_lambda, rho=rho, max_goals=max_goals)
+    remaining_home_goals, remaining_away_goals = np.unravel_index(int(np.argmax(matrix)), matrix.shape)
+    return int(remaining_home_goals + home_goal_offset), int(remaining_away_goals + away_goal_offset)
 
 
 def dixon_coles_tau(home_goals: int, away_goals: int, home_lambda: float, away_lambda: float, rho: float) -> float:
@@ -400,6 +513,14 @@ def _clean_feature_vector(feature_vector: np.ndarray) -> np.ndarray:
     if clean.size != len(FEATURE_NAMES):
         raise ValueError(f"Expected {len(FEATURE_NAMES)} features, got {clean.size}.")
     return clean
+
+
+def _current_score(feature_vector: np.ndarray) -> tuple[int, int]:
+    values = _as_feature_dict(feature_vector)
+    return (
+        max(0, int(round(values["live_home_goals"]))),
+        max(0, int(round(values["live_away_goals"]))),
+    )
 
 
 def _as_feature_dict(values: np.ndarray) -> dict[str, float]:
