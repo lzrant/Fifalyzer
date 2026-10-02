@@ -65,9 +65,53 @@ The app runs without keys using bundled sample data. External API sync scripts w
 - `GET /team/{id}/form` - team form and squad quality summary
 - `GET /standings` - league table with projected points
 
-## Retraining
+## Fifalyzer CSV Analysis
 
-The baseline model is deterministic and explainable. To evaluate it on historical match rows:
+Futlyzer includes `fifalyzer`, a Python data-analysis pipeline for FIFA/EA FC player stats CSV files. It ingests raw exports, normalizes common FIFA column names, validates data quality, aggregates squad and position trends, and produces report-ready JSON with visualization specs.
+
+```bash
+python -m fifalyzer.cli path/to/fifa_stats.csv --output reports/fifa_report.json
+```
+
+The pipeline is split into focused modules:
+
+- `fifalyzer.parsing` - CSV ingestion, header normalization, and value parsing such as `€3.5M` or `€250K`
+- `fifalyzer.cleaning` - typed NumPy column construction and invalid-row filtering
+- `fifalyzer.validation` - required-column, rating-range, age, duplicate, and money checks
+- `fifalyzer.aggregation` - team, position, top-player, and scouting-value summaries
+- `fifalyzer.reports` - actionable recommendations plus bar/scatter visualization payloads
+
+Supported FIFA-style aliases include `Name`/`Player`, `Club`/`Team`, `OVA`/`Overall`, `POT`/`Potential`, `Value`, `Wage`, `PAC`, `SHO`, `PAS`, `DRI`, `DEF`, and `PHY`. The implementation uses vectorized NumPy operations for validation and scoring, and the automated tests exercise datasets up to 10,000 rows.
+
+Generated reports include:
+
+- Data-quality status, warnings, invalid-row counts, and row totals
+- KPI totals such as players analyzed, teams analyzed, average overall, average potential, and market value
+- Team and position summaries for squad benchmarking
+- Top players and value-opportunity shortlists
+- Visualization specs for team strength and potential-versus-value charts
+
+## ML Model
+
+The match predictor keeps a stable `predict_match` Python contract for the API, and its outcome probabilities are produced by transparent football mathematics in `ml/math_model.py`:
+
+- normalized feature edges are combined into a strength score
+- expected home and away goals are calculated with positive exponential rates
+- home/draw/away probabilities come from an independent Poisson score matrix
+- live match state adjusts expected goals by current score and elapsed time
+
+This keeps the prediction layer inspectable and deterministic while still giving probability outputs instead of hard labels.
+
+Historical rows can be pulled from public `football-data.co.uk` CSV files and transformed into the same feature schema:
+
+```bash
+cd data-ingestion
+python sync_sources.py --source football-data-uk --seasons 2223 2324 2425 2526 --output ../data/engineered_matches.csv
+```
+
+The engineered rows include rolling form, rolling goals, rest days, shot-based expected-goals proxies, head-to-head history, and market-implied probabilities when odds columns are available.
+
+To evaluate the model on historical match rows:
 
 ```bash
 python ml/evaluate.py data/sample_matches.csv
@@ -79,7 +123,7 @@ Expected CSV columns:
 home_team_id,away_team_id,home_goals,away_goals,home_recent_form_score,away_recent_form_score,h2h_win_rate_home,home_avg_goals_scored,away_avg_goals_conceded,home_squad_fifa_avg,away_squad_fifa_avg,home_key_player_out,away_key_player_out,home_days_since_last_match,away_days_since_last_match,home_xg_per_game_rolling,away_xga_per_game_rolling
 ```
 
-Evaluate with log-loss and Brier score, then replace `ml/predictor.py` with a trained scikit-learn or XGBoost model while preserving the public `predict_match` contract.
+Evaluation reports log-loss and Brier score while preserving the same match-feature schema used by the API.
 
 ## Data Honesty Rules
 
@@ -88,3 +132,11 @@ Evaluate with log-loss and Brier score, then replace `ml/predictor.py` with a tr
 - Surface `data_freshness` and `confidence_score` with every prediction.
 - Treat odds-derived value signals as model-market divergence, not betting advice.
 
+## Tests
+
+```bash
+pip install -r requirements-dev.txt
+pytest
+```
+
+The suite covers the Fifalyzer parsing, validation, reporting, CLI behavior, 10k-row processing path, and ML prediction contract.

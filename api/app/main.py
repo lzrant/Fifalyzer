@@ -6,6 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from ml.predictor import MatchFeatures, predict_match
 
 from .models import (
+    CustomPredictionRequest,
     Fixture,
     PlayerCard,
     PredictionRequest,
@@ -15,7 +16,7 @@ from .models import (
     TacticalReport,
     TeamForm,
 )
-from .sample_data import FIXTURES, H2H, PLAYERS, STANDINGS, TEAMS
+from .sample_data import FIXTURES, H2H, NOW, PLAYERS, STANDINGS, TEAMS
 
 app = FastAPI(title="Futlyzer Football AI Analyzer", version="0.1.0")
 
@@ -36,6 +37,56 @@ def health() -> dict[str, str]:
 @app.post("/predict", response_model=PredictionResponse)
 def predict(request: PredictionRequest) -> PredictionResponse:
     return _build_prediction(request)
+
+
+@app.post("/predict/custom", response_model=PredictionResponse)
+def predict_custom(request: CustomPredictionRequest) -> PredictionResponse:
+    features = MatchFeatures(
+        home_recent_form_score=request.home_recent_form_score,
+        away_recent_form_score=request.away_recent_form_score,
+        h2h_win_rate_home=request.h2h_win_rate_home,
+        home_avg_goals_scored=request.home_avg_goals_scored,
+        away_avg_goals_conceded=request.away_avg_goals_conceded,
+        home_squad_fifa_avg=request.home_squad_fifa_avg,
+        away_squad_fifa_avg=request.away_squad_fifa_avg,
+        home_key_player_out=request.home_key_player_out,
+        away_key_player_out=request.away_key_player_out,
+        home_days_since_last_match=request.home_days_since_last_match,
+        away_days_since_last_match=request.away_days_since_last_match,
+        home_xg_per_game_rolling=request.home_xg_per_game_rolling,
+        away_xga_per_game_rolling=request.away_xga_per_game_rolling,
+        minute=request.minute if request.include_live_state else None,
+        home_goals=request.home_goals if request.include_live_state else None,
+        away_goals=request.away_goals if request.include_live_state else None,
+    )
+    prediction = predict_match(features)
+    tactical_report = _tactical_report(
+        home_name=request.home_team,
+        away_name=request.away_team,
+        home_formation=request.home_formation or "4-3-3",
+        away_formation=request.away_formation or "4-2-3-1",
+        home_set_piece=request.home_squad_fifa_avg / 99,
+        away_set_piece=request.away_squad_fifa_avg / 99,
+    )
+
+    return PredictionResponse(
+        match_id=f"custom-{request.home_team.lower().replace(' ', '-')}-{request.away_team.lower().replace(' ', '-')}",
+        home_team=request.home_team,
+        away_team=request.away_team,
+        probabilities=ProbabilityBreakdown(
+            home_win=prediction.home_win,
+            draw=prediction.draw,
+            away_win=prediction.away_win,
+        ),
+        confidence_score=prediction.confidence_score,
+        predicted_scoreline=prediction.predicted_scoreline,
+        upset_alert=prediction.upset_alert,
+        insufficient_data=prediction.insufficient_data,
+        data_freshness=NOW,
+        drivers=prediction.drivers,
+        tactical_report=tactical_report,
+        analyst_summary=_summary(request.home_team, request.away_team, prediction.drivers, prediction.confidence_score),
+    )
 
 
 @app.get("/fixtures", response_model=list[Fixture])
@@ -221,4 +272,3 @@ def _summary(home_name: str, away_name: str, drivers: list[str], confidence: flo
         f"A secondary signal is that {support}. "
         f"The confidence band is {qualifier}, so the probabilities should be read with the displayed data freshness and missing-data flags."
     )
-

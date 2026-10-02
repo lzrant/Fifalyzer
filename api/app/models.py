@@ -17,6 +17,30 @@ class PredictionRequest(BaseModel):
     away_goals: int | None = Field(default=None, ge=0)
 
 
+class CustomPredictionRequest(BaseModel):
+    home_team: str = Field(min_length=1)
+    away_team: str = Field(min_length=1)
+    home_recent_form_score: float = Field(ge=0, le=1)
+    away_recent_form_score: float = Field(ge=0, le=1)
+    h2h_win_rate_home: float = Field(ge=0, le=1)
+    home_avg_goals_scored: float = Field(ge=0)
+    away_avg_goals_conceded: float = Field(ge=0)
+    home_squad_fifa_avg: float = Field(ge=0, le=99)
+    away_squad_fifa_avg: float = Field(ge=0, le=99)
+    home_key_player_out: bool = False
+    away_key_player_out: bool = False
+    home_days_since_last_match: int = Field(ge=0)
+    away_days_since_last_match: int = Field(ge=0)
+    home_xg_per_game_rolling: float | None = Field(default=None, ge=0)
+    away_xga_per_game_rolling: float | None = Field(default=None, ge=0)
+    home_formation: str | None = None
+    away_formation: str | None = None
+    include_live_state: bool = False
+    minute: int | None = Field(default=None, ge=0, le=130)
+    home_goals: int | None = Field(default=None, ge=0)
+    away_goals: int | None = Field(default=None, ge=0)
+
+
 class ProbabilityBreakdown(BaseModel):
     home_win: float
     draw: float
@@ -87,4 +111,3 @@ class StandingRow(BaseModel):
     points: int
     projected_points: int
     model_note: str
-
