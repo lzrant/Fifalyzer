@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 
+from ml.evaluate import LABELS, load_rows, model_probabilities
 from ml.math_model import (
     DEFAULT_WEIGHTS,
     FEATURE_NAMES,
@@ -92,6 +95,17 @@ def test_dixon_coles_adjusts_only_low_score_cells_against_standard_poisson() -> 
 
 def test_weight_vector_matches_feature_contract() -> None:
     assert len(DEFAULT_WEIGHTS) == len(FEATURE_NAMES)
+
+
+def test_training_set_class_rates_are_calibrated_within_two_points() -> None:
+    rows = load_rows(Path(__file__).resolve().parents[1] / "data" / "engineered_matches.csv")
+    predictions = [model_probabilities(row) for row in rows]
+
+    for label_index, label in enumerate(LABELS):
+        predicted_rate = sum(probabilities[label_index] for probabilities in predictions) / len(predictions)
+        observed_rate = sum(1 for row in rows if row.label == label) / len(rows)
+
+        assert abs(predicted_rate - observed_rate) <= 0.02
 
 
 def _feature_vector() -> np.ndarray:

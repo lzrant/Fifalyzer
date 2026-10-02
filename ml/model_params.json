@@ -1,0 +1,32 @@
+{
+  "success": true,
+  "message": "calibrated on data/engineered_matches.csv; home advantage encoded only through base goal rates",
+  "rho": -0.04,
+  "base_home_goals": 1.5549152542372882,
+  "base_away_goals": 1.321271186440678,
+  "weights": {
+    "home_attack_form": 0.18,
+    "home_attack_goals": 0.3,
+    "home_attack_xg": 0.34,
+    "home_attack_squad": 0.14,
+    "away_attack_form": 0.18,
+    "away_attack_goals": 0.3,
+    "away_attack_xg": 0.34,
+    "away_attack_squad": 0.14,
+    "home_defense_form": 0.14,
+    "home_defense_goals_allowed": 0.3,
+    "home_defense_xga": 0.34,
+    "home_defense_squad": 0.16,
+    "away_defense_form": 0.14,
+    "away_defense_goals_allowed": 0.3,
+    "away_defense_xga": 0.34,
+    "away_defense_squad": 0.16,
+    "h2h_home_edge": 0.08,
+    "home_availability": 0.16,
+    "away_availability": 0.16,
+    "fatigue_edge": 0.1,
+    "home_advantage": 0.0,
+    "live_goal_state": 0.22,
+    "live_time_pressure": 0.1
+  }
+}

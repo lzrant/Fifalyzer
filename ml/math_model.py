@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
+import json
 from math import exp, factorial, log
+import os
+from pathlib import Path
 
 import numpy as np
 
@@ -62,7 +66,7 @@ DEFAULT_WEIGHTS = np.array(
         0.16,  # home_availability
         0.16,  # away_availability
         0.10,  # fatigue_edge
-        0.18,  # home_advantage
+        0.00,  # home_advantage; base home/away goal rates already encode venue advantage.
         0.22,  # live_goal_state
         0.10,  # live_time_pressure
     ],
@@ -76,6 +80,7 @@ BASE_HOME_GOALS = 1.38
 BASE_AWAY_GOALS = 1.12
 MAX_GOALS = 10
 DEFAULT_DIXON_COLES_RHO = -0.12
+DEFAULT_MODEL_PARAMS_PATH = Path(__file__).with_name("model_params.json")
 
 
 @dataclass(frozen=True)
@@ -84,6 +89,14 @@ class ComponentScores:
     away_defense_score: float
     away_attack_score: float
     home_defense_score: float
+
+
+@dataclass(frozen=True)
+class ModelParameters:
+    weights: np.ndarray
+    rho: float = DEFAULT_DIXON_COLES_RHO
+    base_home_goals: float = BASE_HOME_GOALS
+    base_away_goals: float = BASE_AWAY_GOALS
 
 
 @dataclass(frozen=True)
@@ -102,7 +115,10 @@ def predict_outcome(
     feature_vector: np.ndarray,
     *,
     weights: np.ndarray | None = None,
+    parameters: ModelParameters | None = None,
     rho: float = DEFAULT_DIXON_COLES_RHO,
+    base_home_goals: float | None = None,
+    base_away_goals: float | None = None,
     missing_critical_data: bool = False,
 ) -> ModelPrediction:
     """Predict H/D/A probabilities from explicit football mathematics.
@@ -116,13 +132,24 @@ def predict_outcome(
     ml/train_weights.py changes the coefficients, not the structure.
     """
     clean_vector = _clean_feature_vector(feature_vector)
-    clean_weights = np.asarray(weights if weights is not None else DEFAULT_WEIGHTS, dtype=float)
+    model_parameters = parameters or load_model_parameters()
+    clean_weights = np.asarray(weights if weights is not None else model_parameters.weights, dtype=float)
     if clean_weights.shape != clean_vector.shape:
         raise ValueError(f"Expected {len(FEATURE_NAMES)} weights, got {clean_weights.size}.")
+    clean_rho = float(rho if parameters is None and weights is not None else model_parameters.rho)
+    if parameters is None and weights is None and rho != DEFAULT_DIXON_COLES_RHO:
+        clean_rho = float(rho)
+    clean_base_home = float(base_home_goals if base_home_goals is not None else model_parameters.base_home_goals)
+    clean_base_away = float(base_away_goals if base_away_goals is not None else model_parameters.base_away_goals)
 
     components = component_scores(clean_vector, clean_weights)
-    expected_home, expected_away = expected_goals(clean_vector, components)
-    probabilities = poisson_outcome_probabilities(expected_home, expected_away, rho=rho)
+    expected_home, expected_away = expected_goals(
+        clean_vector,
+        components,
+        base_home_goals=clean_base_home,
+        base_away_goals=clean_base_away,
+    )
+    probabilities = poisson_outcome_probabilities(expected_home, expected_away, rho=clean_rho)
     confidence = entropy_confidence(probabilities, missing_critical_data=missing_critical_data)
 
     return ModelPrediction(
@@ -133,7 +160,7 @@ def predict_outcome(
         score=components.home_attack_score - components.away_attack_score,
         confidence_score=confidence,
         component_scores=components,
-        rho=rho,
+        rho=clean_rho,
     )
 
 
@@ -194,7 +221,13 @@ def component_scores(feature_vector: np.ndarray, weights: np.ndarray | None = No
     )
 
 
-def expected_goals(feature_vector: np.ndarray, scores: ComponentScores) -> tuple[float, float]:
+def expected_goals(
+    feature_vector: np.ndarray,
+    scores: ComponentScores,
+    *,
+    base_home_goals: float = BASE_HOME_GOALS,
+    base_away_goals: float = BASE_AWAY_GOALS,
+) -> tuple[float, float]:
     """Translate attack and defense scores into Poisson lambdas.
 
     The requested core equations are preserved:
@@ -209,8 +242,8 @@ def expected_goals(feature_vector: np.ndarray, scores: ComponentScores) -> tuple
     live_goal_state = values["live_goal_state"]
     live_time_pressure = _clamp(values["live_time_pressure"], 0.0, 1.0)
 
-    home_lambda = BASE_HOME_GOALS * exp(scores.home_attack_score - scores.away_defense_score)
-    away_lambda = BASE_AWAY_GOALS * exp(scores.away_attack_score - scores.home_defense_score)
+    home_lambda = base_home_goals * exp(scores.home_attack_score - scores.away_defense_score)
+    away_lambda = base_away_goals * exp(scores.away_attack_score - scores.home_defense_score)
 
     if live_time_pressure > 0:
         remaining_share = max(0.12, 1.0 - live_time_pressure * 0.72)
@@ -220,6 +253,29 @@ def expected_goals(feature_vector: np.ndarray, scores: ComponentScores) -> tuple
         away_lambda += max(-live_goal_state, 0.0)
 
     return (_clamp(home_lambda, 0.05, 6.5), _clamp(away_lambda, 0.05, 6.5))
+
+
+@lru_cache(maxsize=8)
+def load_model_parameters(path: str | Path | None = None) -> ModelParameters:
+    params_path = Path(path or os.environ.get("FUTLYZER_MODEL_PARAMS", DEFAULT_MODEL_PARAMS_PATH))
+    if not params_path.exists():
+        return ModelParameters(weights=DEFAULT_WEIGHTS.copy())
+
+    payload = json.loads(params_path.read_text(encoding="utf-8"))
+    raw_weights = payload.get("weights", DEFAULT_WEIGHTS)
+    if isinstance(raw_weights, dict):
+        weights = np.array([float(raw_weights.get(name, DEFAULT_WEIGHTS[index])) for index, name in enumerate(FEATURE_NAMES)], dtype=float)
+    else:
+        weights = np.asarray(raw_weights, dtype=float)
+    if weights.shape != DEFAULT_WEIGHTS.shape:
+        raise ValueError(f"Expected {len(FEATURE_NAMES)} weights in {params_path}, got {weights.size}.")
+
+    return ModelParameters(
+        weights=weights,
+        rho=float(payload.get("rho", DEFAULT_DIXON_COLES_RHO)),
+        base_home_goals=float(payload.get("base_home_goals", BASE_HOME_GOALS)),
+        base_away_goals=float(payload.get("base_away_goals", BASE_AWAY_GOALS)),
+    )
 
 
 def poisson_outcome_probabilities(
@@ -242,10 +298,13 @@ def poisson_outcome_probabilities(
     away = float(np.triu(score_matrix, 1).sum())
     total = home + draw + away
 
+    home_probability = round(home / total, 4)
+    draw_probability = round(draw / total, 4)
+    away_probability = round(1.0 - home_probability - draw_probability, 4)
     return {
-        "home": round(home / total, 4),
-        "draw": round(draw / total, 4),
-        "away": round(away / total, 4),
+        "home": home_probability,
+        "draw": draw_probability,
+        "away": away_probability,
     }
 
 
