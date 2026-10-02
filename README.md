@@ -114,16 +114,16 @@ The engineered rows include rolling form, rolling goals, rest days, shot-based e
 To evaluate the model on historical match rows:
 
 ```bash
-python ml/evaluate.py data/sample_matches.csv
+python ml/evaluate.py data/engineered_matches.csv
 ```
 
 Expected CSV columns:
 
 ```text
-home_team_id,away_team_id,home_goals,away_goals,home_recent_form_score,away_recent_form_score,h2h_win_rate_home,home_avg_goals_scored,away_avg_goals_conceded,home_squad_fifa_avg,away_squad_fifa_avg,home_key_player_out,away_key_player_out,home_days_since_last_match,away_days_since_last_match,home_xg_per_game_rolling,away_xga_per_game_rolling
+season,home_team_id,away_team_id,home_goals,away_goals,home_recent_form_score,away_recent_form_score,h2h_win_rate_home,home_avg_goals_scored,away_avg_goals_conceded,home_squad_fifa_avg,away_squad_fifa_avg,home_key_player_out,away_key_player_out,home_days_since_last_match,away_days_since_last_match,home_xg_per_game_rolling,away_xga_per_game_rolling
 ```
 
-Evaluation reports log-loss and Brier score while preserving the same match-feature schema used by the API.
+Optional `market_home_probability`, `market_draw_probability`, and `market_away_probability` columns enable the market-implied baseline. Evaluation uses walk-forward validation by season and reports log-loss, ranked probability score, class calibration rates, and 10-bin reliability tables for the model, climatology baseline, and market baseline when available.
 
 ## Data Honesty Rules
 

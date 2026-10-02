@@ -107,7 +107,11 @@ def build_feature_vector(features: MatchFeatures) -> np.ndarray:
     home_squad = _centered_squad(features.home_squad_fifa_avg)
     away_squad = _centered_squad(features.away_squad_fifa_avg)
     home_xg = _rate_edge(features.home_xg_per_game_rolling, LEAGUE_AVG_XG, scale=3.0)
-    away_xga_resistance = _rate_edge(LEAGUE_AVG_XGA, features.away_xga_per_game_rolling, scale=3.0)
+    away_xga_resistance = _rate_edge(
+        LEAGUE_AVG_XGA,
+        features.away_xga_per_game_rolling,
+        scale=3.0,
+    ) if features.away_xga_per_game_rolling is not None else 0.0
 
     # Directly observed from the current schema.
     home_attack_goals = _rate_edge(features.home_avg_goals_scored, LEAGUE_AVG_GOALS_FOR, scale=3.0)
